@@ -1,0 +1,141 @@
+import os
+import re
+import sys
+from pathlib import Path
+import ollama # pip install ollama
+
+# configs
+path = Path(r"C:xxxxx")  # Pasta alvo
+output_base = Path("Txt_final_verificado.txt") # Nome base
+modelo = "llama3.2"
+
+# Whitelist (Só lê o que é código/texto util)
+exts = {".py", ".md", ".txt", ".json", ".html", ".css", ".env", ".js", ".sql", ".sh"}
+# Blacklist (Ignora lixo)
+ignorar = {"__pycache__", "venv", ".git", ".idea", ".vscode", "node_modules", "build", "dist", "coverage"}
+
+# Regex para flag imediata (Pega o grosso)
+risco_padroes = [
+    r"(?i)(password|secret|key|token).*['\"][^\s]+['\"]", # chaves genericas
+    r"AKIA[0-9A-Z]{16}", # AWS ID
+    r"sk-[a-zA-Z0-9]{48}", # OpenAI antiga/padrão
+]
+
+def check_ia(texto, arq):
+    """Retorna (True, motivo) se achar risco."""
+    prompt = f"""
+    Atue como AppSec. Analise o arquivo: '{arq}'.
+    Busque credenciais HARDCODED (senhas, keys, secrets REAIS).
+    
+    IGNORAR (Falsos Positivos):
+    - Variáveis de ambiente (os.getenv, process.env).
+    - Placeholders ('your_key', 'admin', 'password123').
+    - Imports e testes unitários.
+
+    SAIDA OBRIGATORIA:
+    - Se seguro: "NEGATIVE"
+    - Se risco: "POSITIVE: <cole o trecho exato do segredo>"
+    
+    Código:
+    {texto[:3500]} 
+    """
+    try:
+        # Temperature 0.1 deixa a IA mais "robô" e menos criativa (menos alucinação)
+        res = ollama.chat(model=modelo, messages=[{'role': 'user', 'content': prompt}], options={'temperature': 0.1})
+        resp_clean = res['message']['content'].strip()
+        
+        if "POSITIVE" in resp_clean.upper():
+            motivo = resp_clean.replace("POSITIVE:", "").strip()
+            return True, motivo
+        return False, ""
+    except Exception as e:
+        return False, f"Erro IA: {e}"
+
+if not path.exists(): sys.exit(f"Pasta não existe: {path}")
+
+# --- Menu de Opções ---
+print(f"\nMenu de tipo de Varredura\n")
+print("1 - Varredura INTELIGENTE (Apenas IA). Lento, mas preciso (Sem Regex).")
+print("2 - Varredura RÁPIDA (Apenas Regex). Instantâneo, mas gera falsos positivos.")
+print("3 - Apenas Gerar TXT (Sem verificações). Apenas estrutura e código.")
+opcao = input("Digite sua opção (1, 2 ou 3): ").strip()
+
+usar_ia = (opcao == '1')
+# CORREÇÃO: Regex só ativa na opção 2. Na opção 1 a IA assume tudo.
+usar_regex = (opcao == '2')
+
+if usar_ia:
+    print(f"\n[MODO INTELIGENTE] Iniciando com {modelo}")
+elif usar_regex:
+    print("\n[MODO RÁPIDO] Usando apenas Regex...")
+else:
+    print("\n[MODO DUMP] Gerando arquivo estruturado sem auditoria...")
+
+print("Obs: O console vai atualizar a linha atual. Pressione Ctrl+C para parar.\n")
+
+# Lógica para não sobrescrever arquivo
+output_final = output_base
+contador = 1
+while output_final.exists():
+    # Cria o arquivo output final, coloca um sufixo numérico caso já exista
+    output_final = output_base.with_name(f"{output_base.stem}_{contador}{output_base.suffix}")
+    contador += 1
+
+with open(output_final, "w", encoding="utf-8") as f:
+    # Ajuste do header conforme o modo escolhido
+    modo_txt = 'IA (INTELIGENTE)' if usar_ia else ('REGEX (RÁPIDO)' if usar_regex else 'SEM AUDITORIA')
+    f.write(f" Txt da scan completa \nOrigem: {path}\nModo: {modo_txt}\n\n")
+
+    for root, dirs, files in os.walk(path):
+        # Filtra pastas in-place (impede descida em lixo)
+        dirs[:] = [d for d in dirs if d not in ignorar]
+
+        for file in files:
+            caminho_completo = Path(root) / file 
+            
+            # Evita ler qualquer arquivo de dump gerado anteriormente
+            if "Txt_final_verificado" in file: continue 
+
+            if caminho_completo.suffix in exts:
+                try:
+                    rel = caminho_completo.relative_to(path)
+                    txt = caminho_completo.read_text(encoding="utf-8", errors="replace")
+                    
+                    alerts = []
+                    
+                    # Regex (Só roda se usuário escolheu opção 2)
+                    if usar_regex and any(re.search(p, txt) for p in risco_padroes):
+                        alerts.append("[ALERTA REGEX]")
+                        print(f"[!] REGEX DETECTOU: {str(rel):<50}") 
+
+                    # IA (Só roda se usuário escolheu opção 1)
+                    if usar_ia:
+                        # O end='\r' mantém a linha se atualizando
+                        print(f"[..] IA validando: {str(rel):<60}", end="\r")
+                        
+                        is_risk, reason = check_ia(txt, str(rel))
+                        
+                        if is_risk:
+                            alerts.append(f"[ALERTA IA: {reason[:40]}...]")
+                            # Printa o erro confirmado limpando a linha
+                            print(f"[X] RISCO CONFIRMADO: {rel} -> {reason[:50]}...{' '*20}")
+                    else:
+                        # Se não for usar IA, apenas mostra que está lendo para dar feedback visual
+                        print(f"[..] Lendo: {str(rel):<60}", end="\r")
+                    
+                    # Se não teve erro nenhum, pass
+                    if not alerts:
+                        pass
+
+                    # Escrita no arquivo
+                    header_msg = f"\n{' | '.join(alerts)}\n" if alerts else ""
+                    if alerts: 
+                        f.write(f"\n{'!'*60}\nATENCAO: {header_msg}\n{'!'*60}\n")
+                    
+                    f.write(f"\n{'='*50}\nFILE: {rel}\n{'='*50}\n")
+                    f.write(txt + "\n")
+
+                except Exception as e:
+                    print(f"\n[Erro] Falha ao ler {file}: {e}")
+
+print(f"\n\n !!!!!!!!!! Concluído !!!!!!!!!\nArquivo salvo em: {output_final.absolute()}")
